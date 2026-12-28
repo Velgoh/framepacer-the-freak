@@ -1768,7 +1768,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     log_info(format!(
-        "=== FRAMEPACER COMPANION v0.3.1 === (elevated={}, config={})",
+        "=== FRAMEPACER COMPANION v{} === (elevated={}, config={})",
+        env!("CARGO_PKG_VERSION"),
         is_process_elevated(),
         config_path.display()
     ));

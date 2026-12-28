@@ -1,3 +1,6 @@
 /target
 /dist
-
+*.log
+*.log.*
+window.json
+data/assets/custom.gif
