@@ -19,7 +19,7 @@ An automatic, zero-overlay companion utility in Rust for Steam's **FramePacer**.
 3. **Multi-Scenario Safeguards**:
    - **Alt-Tab / Minimized Pause**: Detects when FramePacer marks the process inactive or the game window is minimized, freezing cap adjustments until the game returns to focus.
    - **Auto-Detected Log Path**: Resolves `framepacer.exe`'s directory from IPC (`0x00C`) if Steam/FramePacer isn't installed on `C:\`.
-   - **Portable Borderless Window & Custom GIF Picker**: Hover the window to view live telemetry (`IPC` / `ETW`, attached process, status, measured FPS, `G<nn>%`), pause/resume (`F11` hotkey or button), minimize/close, or swap in a custom `.gif` via URL, share page link, file browser, or drag-and-drop (window size and accent colors adapt automatically).
+   - **Portable Borderless Window & Custom GIF Picker**: Hover the window to view live telemetry (`IPC` / `ETW`, attached process, status, measured FPS, `G<nn>%`), pause/resume (`Alt+Shift+A` hotkey or button), minimize/close, or swap in a custom `.gif` via URL, share page link, file browser, or drag-and-drop (window size and accent colors adapt automatically).
 
 ---
 
@@ -101,7 +101,6 @@ drop_recheck_interval_secs = 4.0    # Pulse mode only
 spike_tolerance_ms = 2.0
 late_frame_threshold_ratio = 0.05
 drop_detection_fps = 15
-hotkey_settle_ms = 80
 framepacer_log_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\framepacer\\framepacer.log"
 exclude_processes = []
 auto_enabled_at_startup = true

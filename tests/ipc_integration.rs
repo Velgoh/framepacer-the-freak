@@ -1,7 +1,7 @@
 use framepacer_the_freak::ipc::{
     FramepacerIpc, IPC_MAGIC, IPC_SECTION_SIZE, IPC_VERSION, OFFSET_DLL_ATTACHED,
     OFFSET_LIMITER_ENABLED, OFFSET_REAL_LIMITER_ENABLED, OFFSET_REAL_TARGET_FPS_MHZ,
-    OFFSET_TARGET_FPS,
+    OFFSET_SEQLOCK, OFFSET_TARGET_FPS,
 };
 
 #[test]
@@ -116,9 +116,10 @@ fn test_ipc_raw_memory_layout_verification() {
     assert_eq!(OFFSET_REAL_TARGET_FPS_MHZ, 0x028);
     assert_eq!(OFFSET_REAL_LIMITER_ENABLED, 0x02c);
     assert_eq!(OFFSET_DLL_ATTACHED, 0x408);
-    assert_eq!(IPC_SECTION_SIZE, 1256);
+    assert_eq!(OFFSET_SEQLOCK, 0x4b4);
+    assert_eq!(IPC_SECTION_SIZE, 1208);
     assert_eq!(IPC_MAGIC, 0x43504946);
-    assert_eq!(IPC_VERSION, 5);
+    assert_eq!(IPC_VERSION, 6);
 
     let (en, fps) = server.get_state().unwrap();
     assert!(en);
@@ -126,7 +127,20 @@ fn test_ipc_raw_memory_layout_verification() {
 }
 
 #[test]
+#[ignore = "mutates live FramePacer IPC shared memory"]
 fn test_live_framepacer_ipc_if_running() {
+    struct RestoreGuard<'a> {
+        ipc: &'a mut FramepacerIpc,
+        fps: u32,
+        enabled: bool,
+    }
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.ipc.set_target_fps(self.fps);
+            let _ = self.ipc.set_limiter_enabled(self.enabled);
+        }
+    }
+
     let mut ipc = FramepacerIpc::new();
     if ipc.connect().is_ok() {
         println!("[LIVE TEST] Live FramePacer IPC connected!");
@@ -135,15 +149,16 @@ fn test_live_framepacer_ipc_if_running() {
             "[LIVE TEST] Live FramePacer state: enabled={}, fps={}",
             initial_en, initial_fps
         );
+        let guard = RestoreGuard {
+            ipc: &mut ipc,
+            fps: initial_fps,
+            enabled: initial_en,
+        };
 
         // Test writing 85 FPS
-        ipc.set_target_fps(85).expect("Failed to set target FPS");
-        let (_new_en, new_fps) = ipc.get_state().expect("Failed to read updated state");
+        guard.ipc.set_target_fps(85).expect("Failed to set target FPS");
+        let (_new_en, new_fps) = guard.ipc.get_state().expect("Failed to read updated state");
         assert_eq!(new_fps, 85);
-
-        // Restore original state cleanly
-        let _ = ipc.set_target_fps(initial_fps);
-        let _ = ipc.set_limiter_enabled(initial_en);
         println!("[LIVE TEST] Successfully tested and restored live FramePacer IPC state.");
     } else {
         println!("[INFO] FramePacer is not currently running; live test skipped.");

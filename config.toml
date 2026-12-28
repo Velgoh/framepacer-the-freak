@@ -37,9 +37,6 @@ late_frame_threshold_ratio = 0.05
 # Cutscene drop delta (e.g. 60 -> 30 FPS) triggering immediate snap to 30 FPS
 drop_detection_fps = 15
 
-# Delay (in milliseconds) between synthetic keystrokes for safe processing
-hotkey_settle_ms = 80
-
 # Path to FramePacer's event log
 framepacer_log_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\framepacer\\framepacer.log"
 

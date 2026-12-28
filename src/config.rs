@@ -59,9 +59,6 @@ pub struct AppConfig {
     #[serde(default = "default_drop_detection_fps")]
     pub drop_detection_fps: u32,
 
-    #[serde(default = "default_hotkey_settle_ms")]
-    pub hotkey_settle_ms: u64,
-
     #[serde(default = "default_framepacer_log_path")]
     pub framepacer_log_path: PathBuf,
 
@@ -117,9 +114,6 @@ fn default_late_frame_threshold_ratio() -> f64 {
 fn default_drop_detection_fps() -> u32 {
     15
 }
-fn default_hotkey_settle_ms() -> u64 {
-    80
-}
 fn default_framepacer_log_path() -> PathBuf {
     PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\framepacer\framepacer.log")
 }
@@ -149,7 +143,6 @@ impl Default for AppConfig {
             spike_tolerance_ms: default_spike_tolerance_ms(),
             late_frame_threshold_ratio: default_late_frame_threshold_ratio(),
             drop_detection_fps: default_drop_detection_fps(),
-            hotkey_settle_ms: default_hotkey_settle_ms(),
             framepacer_log_path: default_framepacer_log_path(),
             exclude_processes: default_exclude_processes(),
             auto_enabled_at_startup: default_auto_enabled_at_startup(),
@@ -159,16 +152,34 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(content) = std::fs::read_to_string(path)
-            && let Ok(cfg) = toml::from_str::<AppConfig>(&content)
-        {
+        if !path.exists() {
+            let cfg = AppConfig::default();
+            if let Ok(toml_str) = toml::to_string_pretty(&cfg) {
+                let _ = std::fs::write(path, toml_str);
+            }
             return cfg;
         }
-        let cfg = AppConfig::default();
-        if let Ok(toml_str) = toml::to_string_pretty(&cfg) {
-            let _ = std::fs::write(path, toml_str);
+        match std::fs::read_to_string(path) {
+            Ok(content) => match toml::from_str::<AppConfig>(&content) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    crate::logger::log_warn(format!(
+                        "[CONFIG] Failed to parse {}: {} (using defaults; file left untouched)",
+                        path.display(),
+                        e
+                    ));
+                    AppConfig::default()
+                }
+            },
+            Err(e) => {
+                crate::logger::log_warn(format!(
+                    "[CONFIG] Failed to read {}: {} (using defaults)",
+                    path.display(),
+                    e
+                ));
+                AppConfig::default()
+            }
         }
-        cfg
     }
 
     /// Snaps an FPS value to the nearest step within [min_fps, max_fps].
@@ -214,5 +225,22 @@ mod tests {
         assert_eq!(cfg.clamp_and_round_fps(250.0), 200);
         // 29.8 in a 30 FPS cutscene -> 30
         assert_eq!(cfg.clamp_and_round_fps(29.8), 30);
+    }
+
+    #[test]
+    fn test_load_or_default_preserves_malformed_file() {
+        let path = std::env::temp_dir().join(format!(
+            "fp_malformed_cfg_{}.toml",
+            std::process::id()
+        ));
+        let malformed = "min_fps = \"not_a_number\nmax_fps = 144\n";
+        std::fs::write(&path, malformed).expect("write malformed config");
+
+        let cfg = AppConfig::load_or_default(&path);
+        assert_eq!(cfg.min_fps, 30);
+        let on_disk = std::fs::read_to_string(&path).expect("read config back");
+        assert_eq!(on_disk, malformed);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

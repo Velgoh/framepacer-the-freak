@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows::Win32::System::Diagnostics::Etw::*;
@@ -10,6 +11,19 @@ pub const DXGI_PROVIDER_GUID: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F
 pub const D3D9_PROVIDER_GUID: GUID = GUID::from_u128(0x783ACA0A_790E_4D7F_8451_AA850511C6B9);
 
 static GLOBAL_FRAME_RECORDER: OnceLock<Arc<Mutex<FrameRecorder>>> = OnceLock::new();
+static TARGET_ETW_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Filters system-wide ETW present capture to `pid` (`0` = ignore all and clear stored PIDs).
+pub fn set_target_pid(pid: u32) {
+    TARGET_ETW_PID.store(pid, Ordering::Relaxed);
+    if let Ok(mut rec) = get_global_recorder().lock() {
+        if pid == 0 {
+            rec.pids.clear();
+        } else {
+            rec.pids.retain(|&k, _| k == pid);
+        }
+    }
+}
 
 pub struct FrameRecorder {
     /// Maps PID -> queue of frame present QPC timestamps
@@ -166,26 +180,8 @@ impl FrameRecorder {
         now_qpc: i64,
         warmup: Duration,
     ) -> Option<f64> {
-        let mut intervals = self.get_frame_intervals_recent_at(pid, window, now_qpc, warmup);
-        if intervals.len() < 3 {
-            return None;
-        }
-        intervals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let slice = if intervals.len() >= 10 {
-            let trim = ((intervals.len() as f64) * 0.05).floor() as usize;
-            if trim * 2 < intervals.len() {
-                &intervals[trim..intervals.len() - trim]
-            } else {
-                &intervals[..]
-            }
-        } else {
-            &intervals[..]
-        };
-        let total_ms: f64 = slice.iter().sum();
-        if total_ms <= 0.0 || slice.is_empty() {
-            return None;
-        }
-        Some(1000.0 / (total_ms / slice.len() as f64))
+        let intervals = self.get_frame_intervals_recent_at(pid, window, now_qpc, warmup);
+        crate::analyzer::trimmed_mean_fps(&intervals)
     }
 
     pub fn clear_pid(&mut self, pid: u32) {
@@ -218,11 +214,12 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
 
     if is_present {
         let pid = rec.EventHeader.ProcessId;
-        let ts = rec.EventHeader.TimeStamp;
-        if pid > 4
-            && let Ok(mut rec) = get_global_recorder().lock()
+        let target = TARGET_ETW_PID.load(Ordering::Relaxed);
+        if target != 0
+            && pid == target
+            && let Ok(mut rec_map) = get_global_recorder().lock()
         {
-            rec.record_present(pid, ts);
+            rec_map.record_present(pid, rec.EventHeader.TimeStamp);
         }
     }
 }
@@ -503,5 +500,23 @@ mod tests {
             "Expected ~120 FPS after warmup & outlier trim, got {:.2}",
             fps
         );
+    }
+
+    #[test]
+    fn test_set_target_pid_prunes_unrelated_pids() {
+        let global = get_global_recorder();
+        {
+            let mut rec = global.lock().unwrap();
+            rec.record_present(9101, 100);
+            rec.record_present(9102, 200);
+        }
+        set_target_pid(9101);
+        {
+            let rec = global.lock().unwrap();
+            assert!(rec.pids.contains_key(&9101));
+            assert!(!rec.pids.contains_key(&9102));
+        }
+        set_target_pid(0);
+        assert!(global.lock().unwrap().pids.is_empty());
     }
 }

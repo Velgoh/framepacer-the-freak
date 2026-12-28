@@ -8,4 +8,5 @@ pub mod logger;
 pub mod logparse;
 pub mod logtail;
 pub mod telemetry;
+pub mod tray;
 pub mod ui;

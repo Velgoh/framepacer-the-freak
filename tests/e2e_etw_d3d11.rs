@@ -1,4 +1,4 @@
-use framepacer_the_freak::etw::{EtwTraceSession, get_global_recorder};
+use framepacer_the_freak::etw::{EtwTraceSession, get_global_recorder, set_target_pid};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -53,6 +53,7 @@ fn test_realtime_etw_dxgi_present_capture() {
         .expect("Failed to spawn fp-testgame");
 
     let child_pid = child.id();
+    set_target_pid(child_pid);
     let status = child.wait().expect("Failed to wait on fp-testgame");
     assert!(status.success());
 
@@ -86,5 +87,6 @@ fn test_realtime_etw_dxgi_present_capture() {
     );
 
     // Stop trace session cleanly
+    set_target_pid(0);
     drop(session);
 }

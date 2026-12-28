@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -18,9 +19,10 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::core::{PCWSTR, PWSTR};
 
 pub const DEFAULT_GIF_BYTES: &[u8] = include_bytes!("../assets/default.gif");
-pub const KAINE_GIF_BYTES: &[u8] = DEFAULT_GIF_BYTES;
 pub const MAX_GIF_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_GIF_FRAMES: usize = 400;
+pub const MAX_GIF_DIMENSION: usize = 512;
+pub const MAX_GIF_DECODED_BYTES: usize = 128 * 1024 * 1024;
 const TARGET_WINDOW_AREA: f32 = 300.0 * 228.0;
 
 static NEXT_GIF_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -172,8 +174,26 @@ pub fn compute_window_size_for_gif(dims: (usize, usize)) -> [f32; 2] {
     ]
 }
 
+/// Clamps decoded GIF dimensions proportionally so neither side exceeds `MAX_GIF_DIMENSION`.
+pub fn compute_safe_gif_dimensions(dims: (usize, usize)) -> (usize, usize) {
+    let (w, h) = dims;
+    if w == 0 || h == 0 {
+        return (w, h);
+    }
+    let max_side = w.max(h);
+    if max_side <= MAX_GIF_DIMENSION {
+        return (w, h);
+    }
+    let scale = (MAX_GIF_DIMENSION as f64) / (max_side as f64);
+    (
+        ((w as f64 * scale).round() as usize).clamp(1, MAX_GIF_DIMENSION),
+        ((h as f64 * scale).round() as usize).clamp(1, MAX_GIF_DIMENSION),
+    )
+}
+
 pub struct GifPlayer {
-    frames: Vec<(ColorImage, Duration)>,
+    pending_frames: Vec<ColorImage>,
+    frame_delays: Vec<Duration>,
     textures: Vec<TextureHandle>,
     current_index: usize,
     last_frame_time: Instant,
@@ -183,7 +203,7 @@ pub struct GifPlayer {
 }
 
 impl GifPlayer {
-    /// Decodes raw GIF bytes and pre-caches frame images into memory (capped at `MAX_GIF_FRAMES`).
+    /// Decodes raw GIF bytes and pre-caches frame images into memory, bounded by frame, pixel, and byte limits.
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if !is_gif_magic(bytes) {
             return Err("Not a valid GIF image".to_string());
@@ -191,8 +211,10 @@ impl GifPlayer {
         let decoder =
             GifDecoder::new(Cursor::new(bytes)).map_err(|e| format!("GIF decode error: {}", e))?;
 
-        let mut frames = Vec::new();
-        let mut first_dims = (0, 0);
+        let mut pending_frames = Vec::new();
+        let mut frame_delays = Vec::new();
+        let mut target_dims = (0, 0);
+        let mut decoded_bytes: usize = 0;
 
         for (i, frame_res) in decoder.into_frames().take(MAX_GIF_FRAMES).enumerate() {
             let frame = frame_res.map_err(|e| format!("Collect frame error: {}", e))?;
@@ -204,33 +226,56 @@ impl GifPlayer {
             };
             let delay = Duration::from_millis(ms.max(16));
             let buffer = frame.into_buffer();
-            let size = [buffer.width() as usize, buffer.height() as usize];
+            let raw_dims = (buffer.width() as usize, buffer.height() as usize);
             if i == 0 {
-                first_dims = (size[0], size[1]);
+                target_dims = compute_safe_gif_dimensions(raw_dims);
             }
-            let pixels = buffer.into_raw();
-            let color_image = ColorImage::from_rgba_unmultiplied(size, &pixels);
-            frames.push((color_image, delay));
+            let (tw, th) = target_dims;
+            let bytes_per_frame = tw.saturating_mul(th).saturating_mul(4);
+            if decoded_bytes.saturating_add(bytes_per_frame) > MAX_GIF_DECODED_BYTES {
+                if pending_frames.is_empty() {
+                    return Err("GIF exceeds 128 MB decoded memory limit".to_string());
+                }
+                break;
+            }
+            decoded_bytes += bytes_per_frame;
+
+            let color_image = if raw_dims == target_dims {
+                let pixels = buffer.into_raw();
+                ColorImage::from_rgba_unmultiplied([tw, th], &pixels)
+            } else {
+                let resized = image::imageops::resize(
+                    &buffer,
+                    tw as u32,
+                    th as u32,
+                    image::imageops::FilterType::Triangle,
+                );
+                let pixels = resized.into_raw();
+                ColorImage::from_rgba_unmultiplied([tw, th], &pixels)
+            };
+            pending_frames.push(color_image);
+            frame_delays.push(delay);
         }
 
-        if frames.is_empty() {
+        if pending_frames.is_empty() {
             return Err("GIF contains no frames".to_string());
         }
 
-        let palette = GifPalette::from_image(&frames[0].0);
+        let palette = GifPalette::from_image(&pending_frames[0]);
 
         Ok(Self {
-            frames,
+            pending_frames,
+            frame_delays,
             textures: Vec::new(),
             current_index: 0,
             last_frame_time: Instant::now(),
-            dimensions: first_dims,
+            dimensions: target_dims,
             generation: NEXT_GIF_GENERATION.fetch_add(1, Ordering::Relaxed),
             palette,
         })
     }
 
-    /// Loads custom saved GIF if present, otherwise falls back to built-in Kaine GIF.
+    /// Loads custom saved GIF if present, otherwise falls back to the built-in default GIF.
     pub fn load_default() -> Self {
         let mut custom_candidates = vec![get_custom_gif_path()];
         custom_candidates.push(PathBuf::from("data/assets/custom.gif"));
@@ -293,7 +338,7 @@ impl GifPlayer {
     }
 
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        self.frame_delays.len()
     }
 
     pub fn dimensions(&self) -> (usize, usize) {
@@ -332,27 +377,29 @@ impl GifPlayer {
         }
     }
 
-    /// Pre-caches all decoded frame buffers into GPU texture handles.
+    /// Uploads decoded frame buffers to GPU textures and releases raw CPU pixel memory.
     pub fn prepare_textures(&mut self, ctx: &Context) {
-        if self.textures.is_empty() && !self.frames.is_empty() {
+        if self.textures.is_empty() && !self.pending_frames.is_empty() {
+            let gen_id = self.generation;
             self.textures = self
-                .frames
-                .iter()
+                .pending_frames
+                .drain(..)
                 .enumerate()
-                .map(|(i, (img, _))| {
+                .map(|(i, img)| {
                     ctx.load_texture(
-                        format!("freak_gif_{}_{}", self.generation, i),
-                        img.clone(),
+                        format!("freak_gif_{}_{}", gen_id, i),
+                        img,
                         TextureOptions::LINEAR,
                     )
                 })
                 .collect();
+            self.pending_frames.shrink_to_fit();
         }
     }
 
     /// Returns the active frame texture handle and requests a scheduled repaint.
     pub fn update_and_get_texture(&mut self, ctx: &Context) -> Option<&TextureHandle> {
-        if self.frames.is_empty() {
+        if self.frame_delays.is_empty() {
             return None;
         }
 
@@ -360,14 +407,14 @@ impl GifPlayer {
 
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_frame_time);
-        let mut current_delay = self.frames[self.current_index].1;
+        let mut current_delay = self.frame_delays[self.current_index];
 
         if elapsed >= current_delay {
             let mut remaining_elapsed = elapsed;
             while remaining_elapsed >= current_delay {
                 remaining_elapsed -= current_delay;
-                self.current_index = (self.current_index + 1) % self.frames.len();
-                current_delay = self.frames[self.current_index].1;
+                self.current_index = (self.current_index + 1) % self.frame_delays.len();
+                current_delay = self.frame_delays[self.current_index];
             }
             self.last_frame_time = now.checked_sub(remaining_elapsed).unwrap_or(now);
         }
@@ -613,6 +660,22 @@ pub fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
             .map_err(|e| format!("HTTP response failed: {}", e))?;
 
+        let mut status_code: u32 = 0;
+        let mut status_size = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && !(200..300).contains(&status_code)
+        {
+            return Err(format!("HTTP error {}", status_code));
+        }
+
         let mut out = Vec::new();
         loop {
             let mut avail = 0u32;
@@ -842,5 +905,12 @@ mod tests {
         };
         let gray_pal = GifPalette::from_image(&gray_img);
         assert!(gray_pal.accent.r() > 150 && gray_pal.accent_bright.r() > gray_pal.accent.r());
+    }
+
+    #[test]
+    fn test_compute_safe_gif_dimensions_caps_oversized_gif() {
+        assert_eq!(compute_safe_gif_dimensions((498, 498)), (498, 498));
+        assert_eq!(compute_safe_gif_dimensions((1920, 1080)), (512, 288));
+        assert_eq!(compute_safe_gif_dimensions((1080, 1920)), (288, 512));
     }
 }

@@ -13,7 +13,7 @@ fn main() {
         let manifest_path = manifest_dir.join("assets").join("app.manifest");
 
         // Embed requireAdministrator UAC manifest only in the main GUI binary
-        // so cargo test, fp-probe, and fp-testgame do not trigger UAC prompts.
+        // so cargo test and fp-testgame do not trigger UAC prompts.
         println!("cargo:rustc-link-arg-bin=framepacer-the-freak=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=framepacer-the-freak=/MANIFESTINPUT:{}",

@@ -14,10 +14,7 @@ pub fn is_key_physically_down(vk: VIRTUAL_KEY) -> bool {
 pub fn check_toggle_hotkey(was_down: &mut bool) -> bool {
     let alt_down = is_key_physically_down(VK_MENU);
     let shift_down = is_key_physically_down(VK_SHIFT);
-    let a_down = unsafe {
-        let key_state = GetAsyncKeyState(COMPANION_HOTKEY_VK as i32) as u16;
-        (key_state & 0x8001) != 0
-    };
+    let a_down = is_key_physically_down(VIRTUAL_KEY(COMPANION_HOTKEY_VK as u16));
 
     let is_down = alt_down && shift_down && a_down;
     let just_pressed = is_down && !*was_down;

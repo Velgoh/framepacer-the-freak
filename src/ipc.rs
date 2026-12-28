@@ -7,17 +7,22 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
-/// Default Win32 FileMapping object name used by FramePacer v5
-pub const FRAME_PACER_IPC_NAME: &str = r"Local\FramepacerIPC_v5";
+/// Default Win32 FileMapping object name used by FramePacer v6
+pub const FRAME_PACER_IPC_NAME: &str = r"Local\FramepacerIPC_v6";
 
-/// Total size in bytes of the FramePacer IPC shared memory section
-pub const IPC_SECTION_SIZE: usize = 1256;
+/// Total size in bytes of the FramePacer v6 IPC shared memory section
+pub const IPC_SECTION_SIZE: usize = 1208;
 
 /// FramePacer IPC Header Magic: "FIPC" (0x43504946 in little-endian)
 pub const IPC_MAGIC: u32 = 0x43504946;
 
-/// FramePacer IPC Header Version (5)
-pub const IPC_VERSION: u32 = 5;
+/// FramePacer IPC Header Version (6)
+pub const IPC_VERSION: u32 = 6;
+
+const FRAME_PACER_IPC_NAME_V5: &str = r"Local\FramepacerIPC_v5";
+const IPC_SECTION_SIZE_V5: usize = 1256;
+const IPC_VERSION_V5: u32 = 5;
+const OFFSET_SEQLOCK_V5: usize = 0x4dc;
 
 // --- Native FramePacer Protocol Offsets (verified against framepacer.exe & framepacer.dll) ---
 /// Offset to FramePacer owner process ID (u32) in shared memory header
@@ -35,14 +40,8 @@ pub const OFFSET_REAL_LIMITER_ENABLED: usize = 0x02c; // 44 decimal
 /// Offset to frametime ring write index (u32) in FramePacer v5
 pub const OFFSET_FRAMETIME_WRITE_IDX: usize = 0x030; // 48 decimal
 
-/// Backward-compatible alias for offset 0x030 (frametime ring write index in FramePacer v5).
-pub const OFFSET_REFRESH_RATE_MHZ: usize = OFFSET_FRAMETIME_WRITE_IDX;
-
 /// Offset to process active state (u32: 2 = inactive/bypass, != 2 = active)
 pub const OFFSET_PROCESS_ACTIVE_STATE: usize = 0x034; // 52 decimal
-
-/// Offset to limiter mode (u32: 2 = normal/inactive)
-pub const OFFSET_LIMITER_MODE: usize = OFFSET_PROCESS_ACTIVE_STATE;
 
 /// Offset to the 120-entry `f64` frametime ring buffer (in ms) written by framepacer.dll
 pub const OFFSET_FRAMETIME_RING: usize = 0x038; // 56 decimal
@@ -53,17 +52,14 @@ pub const FRAMETIME_RING_LEN: usize = 120;
 /// Offset to in-game pacing DLL attachment status (u32: 1 = attached, 0 = detached)
 pub const OFFSET_DLL_ATTACHED: usize = 0x408; // 1032 decimal
 
-/// Offset to probe/state enum in FramePacer v5 (u32: NOT a PID — e.g. 2 during probe)
-pub const OFFSET_GAME_PID: usize = 0x40c; // 1036 decimal
+/// Offset to probe/state enum in FramePacer v5/v6 (u32: NOT a PID — e.g. 2 during probe)
+pub const OFFSET_PROBE_STATE: usize = 0x40c; // 1036 decimal
 
 /// Offset to in-game target process ID written by in-game DLL hook (u32)
 pub const OFFSET_DLL_GAME_PID: usize = 0x420; // 1056 decimal
 
-/// Offset to in-game pacing active flag (u32: non-zero = actively pacing)
-pub const OFFSET_PACING_ACTIVE: usize = 0x424; // 1060 decimal
-
-/// Offset to IPC seqlock counter in FramePacer v5
-pub const OFFSET_SEQLOCK: usize = 0x4dc; // 1244 decimal
+/// Offset to IPC seqlock counter in FramePacer v6
+pub const OFFSET_SEQLOCK: usize = 0x4b4; // 1204 decimal
 
 // --- Backward-Compatible Offsets (Mock Test Harness Only) ---
 /// Legacy specification offset for limiter_enabled (0x408).
@@ -103,7 +99,7 @@ impl fmt::Display for IpcError {
 
 impl std::error::Error for IpcError {}
 
-/// Safe wrapper for Windows Shared Memory IPC with FramePacer's `Local\FramepacerIPC_v5`.
+/// Safe wrapper for Windows Shared Memory IPC with FramePacer (`Local\FramepacerIPC_v6`, v5 fallback).
 /// Allows instant, zero-keystroke cap adjustments and limiter toggling.
 pub struct FramepacerIpc {
     mapping_name: String,
@@ -111,6 +107,9 @@ pub struct FramepacerIpc {
     view_ptr: *mut u8,
     #[allow(dead_code)]
     is_owner: bool,
+    protocol_version: u32,
+    section_size: usize,
+    seqlock_offset: usize,
 }
 
 unsafe impl Send for FramepacerIpc {}
@@ -123,7 +122,7 @@ impl Default for FramepacerIpc {
 }
 
 impl FramepacerIpc {
-    /// Creates a new disconnected IPC interface pointing to default `Local\FramepacerIPC_v5`.
+    /// Creates a new disconnected IPC interface pointing to default `Local\FramepacerIPC_v6`.
     pub fn new() -> Self {
         Self::with_name(FRAME_PACER_IPC_NAME)
     }
@@ -135,7 +134,15 @@ impl FramepacerIpc {
             handle: None,
             view_ptr: std::ptr::null_mut(),
             is_owner: false,
+            protocol_version: IPC_VERSION,
+            section_size: IPC_SECTION_SIZE,
+            seqlock_offset: OFFSET_SEQLOCK,
         }
+    }
+
+    /// Returns the active IPC protocol version (6 or 5).
+    pub fn protocol_version(&self) -> u32 {
+        self.protocol_version
     }
 
     /// Returns whether the shared memory section is currently mapped and accessible.
@@ -155,19 +162,24 @@ impl FramepacerIpc {
             let size = std::ptr::read_volatile(self.view_ptr.add(8) as *const u32);
             let active = std::ptr::read_volatile(self.view_ptr.add(OFFSET_IPC_ACTIVE) as *const u32);
             magic == IPC_MAGIC
-                && version == IPC_VERSION
-                && size == IPC_SECTION_SIZE as u32
+                && version == self.protocol_version
+                && size == self.section_size as u32
                 && active == 1
         };
         fence(Ordering::SeqCst);
         alive
     }
 
-    /// Connects to the existing FramePacer shared memory section.
-    pub fn connect(&mut self) -> Result<(), IpcError> {
+    fn connect_mapping(
+        &mut self,
+        name: &str,
+        version: u32,
+        size: usize,
+        seqlock_offset: usize,
+    ) -> Result<(), IpcError> {
         self.disconnect();
 
-        let mut utf16: Vec<u16> = self.mapping_name.encode_utf16().collect();
+        let mut utf16: Vec<u16> = name.encode_utf16().collect();
         utf16.push(0);
 
         unsafe {
@@ -180,10 +192,10 @@ impl FramepacerIpc {
                     .map_err(IpcError::OpenMappingFailed)?,
             };
 
-            let view = MapViewOfFile(handle, FILE_MAP(rw_access), 0, 0, IPC_SECTION_SIZE);
+            let view = MapViewOfFile(handle, FILE_MAP(rw_access), 0, 0, size);
 
             let view_ptr = if view.Value.is_null() {
-                let view_all = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, IPC_SECTION_SIZE);
+                let view_all = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
                 if view_all.Value.is_null() {
                     let err = windows::core::Error::from_thread();
                     let _ = CloseHandle(handle);
@@ -197,6 +209,9 @@ impl FramepacerIpc {
             self.handle = Some(handle);
             self.view_ptr = view_ptr as *mut u8;
             self.is_owner = false;
+            self.protocol_version = version;
+            self.section_size = size;
+            self.seqlock_offset = seqlock_offset;
         }
 
         if !self.is_alive() {
@@ -205,6 +220,30 @@ impl FramepacerIpc {
         }
 
         Ok(())
+    }
+
+    /// Connects to the existing FramePacer shared memory section (v6, with v5 fallback).
+    pub fn connect(&mut self) -> Result<(), IpcError> {
+        let name = self.mapping_name.clone();
+        match self.connect_mapping(&name, IPC_VERSION, IPC_SECTION_SIZE, OFFSET_SEQLOCK) {
+            Ok(()) => Ok(()),
+            Err(v6_err) if name == FRAME_PACER_IPC_NAME => {
+                if self
+                    .connect_mapping(
+                        FRAME_PACER_IPC_NAME_V5,
+                        IPC_VERSION_V5,
+                        IPC_SECTION_SIZE_V5,
+                        OFFSET_SEQLOCK_V5,
+                    )
+                    .is_ok()
+                {
+                    Ok(())
+                } else {
+                    Err(v6_err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Ensures that the IPC section is connected, attempting to connect if not already.
@@ -218,6 +257,15 @@ impl FramepacerIpc {
 
     /// Creates a mock shared memory section for testing without needing FramePacer running.
     pub fn create_mock_for_test(name: &str) -> Result<Self, IpcError> {
+        Self::create_mock_with_layout(name, IPC_VERSION, IPC_SECTION_SIZE, OFFSET_SEQLOCK)
+    }
+
+    fn create_mock_with_layout(
+        name: &str,
+        version: u32,
+        size: usize,
+        seqlock_offset: usize,
+    ) -> Result<Self, IpcError> {
         let mut utf16: Vec<u16> = name.encode_utf16().collect();
         utf16.push(0);
 
@@ -227,12 +275,12 @@ impl FramepacerIpc {
                 None,
                 PAGE_READWRITE,
                 0,
-                IPC_SECTION_SIZE as u32,
+                size as u32,
                 PCWSTR(utf16.as_ptr()),
             )
             .map_err(IpcError::CreateMappingFailed)?;
 
-            let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, IPC_SECTION_SIZE);
+            let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
 
             if view.Value.is_null() {
                 let err = windows::core::Error::from_thread();
@@ -241,13 +289,13 @@ impl FramepacerIpc {
             }
 
             // Zero-initialize mock memory
-            std::ptr::write_bytes(view.Value as *mut u8, 0, IPC_SECTION_SIZE);
+            std::ptr::write_bytes(view.Value as *mut u8, 0, size);
 
             // Populate valid header so mock matches real FramePacer memory block
             let base = view.Value as *mut u8;
             std::ptr::write_volatile(base as *mut u32, IPC_MAGIC);
-            std::ptr::write_volatile(base.add(4) as *mut u32, IPC_VERSION);
-            std::ptr::write_volatile(base.add(8) as *mut u32, IPC_SECTION_SIZE as u32);
+            std::ptr::write_volatile(base.add(4) as *mut u32, version);
+            std::ptr::write_volatile(base.add(8) as *mut u32, size as u32);
             std::ptr::write_volatile(base.add(0x20) as *mut u32, 1);
 
             Ok(Self {
@@ -255,6 +303,9 @@ impl FramepacerIpc {
                 handle: Some(handle),
                 view_ptr: view.Value as *mut u8,
                 is_owner: true,
+                protocol_version: version,
+                section_size: size,
+                seqlock_offset,
             })
         }
     }
@@ -425,7 +476,7 @@ impl FramepacerIpc {
     }
 
     /// Reads up to `max_samples` recent frametime intervals (in ms) from FramePacer's
-    /// 120-entry `f64` ring buffer (`0x038`) using seqlock `0x4DC`, returning `(write_idx, samples)`.
+    /// 120-entry `f64` ring buffer (`0x038`) using `seqlock_offset`, returning `(write_idx, samples)`.
     pub fn read_frametime_ring(&self, max_samples: usize) -> Result<(u32, Vec<f64>), IpcError> {
         if !self.is_connected() {
             return Err(IpcError::NotConnected);
@@ -436,7 +487,8 @@ impl FramepacerIpc {
 
         for _ in 0..8 {
             let (seq1, write_idx, raw_samples, seq2) = unsafe {
-                let seq1 = std::ptr::read_volatile(self.view_ptr.add(OFFSET_SEQLOCK) as *const u32);
+                let seq1 =
+                    std::ptr::read_volatile(self.view_ptr.add(self.seqlock_offset) as *const u32);
                 if (seq1 & 1) != 0 {
                     std::hint::spin_loop();
                     continue;
@@ -463,7 +515,8 @@ impl FramepacerIpc {
                 }
 
                 fence(Ordering::SeqCst);
-                let seq2 = std::ptr::read_volatile(self.view_ptr.add(OFFSET_SEQLOCK) as *const u32);
+                let seq2 =
+                    std::ptr::read_volatile(self.view_ptr.add(self.seqlock_offset) as *const u32);
                 (seq1, write_idx, buf, seq2)
             };
 
@@ -492,25 +545,26 @@ impl FramepacerIpc {
         Ok(active)
     }
 
-    /// Returns whether the in-game DLL reports pacing is currently active (offset 0x424 != 0).
-    pub fn is_pacing_active(&self) -> Result<bool, IpcError> {
-        if !self.is_connected() {
-            return Err(IpcError::NotConnected);
+    /// Populates the frametime ring buffer on a mock server section (`is_owner == true`) for tests.
+    pub fn write_mock_frametime_ring(&self, write_idx: u32, samples: &[f64]) {
+        if !self.is_connected() || !self.is_owner {
+            return;
         }
-        if !self.is_alive() {
-            return Err(IpcError::SectionClosed);
+        unsafe {
+            let count = samples.len().min(FRAMETIME_RING_LEN);
+            let start = write_idx.saturating_sub(count as u32);
+            for (i, &val) in samples[samples.len() - count..].iter().enumerate() {
+                let slot = (start.wrapping_add(i as u32) as usize) % FRAMETIME_RING_LEN;
+                let byte_off = OFFSET_FRAMETIME_RING + slot * std::mem::size_of::<f64>();
+                std::ptr::write_unaligned(self.view_ptr.add(byte_off) as *mut f64, val);
+            }
+            std::ptr::write_volatile(
+                self.view_ptr.add(OFFSET_FRAMETIME_WRITE_IDX) as *mut u32,
+                write_idx,
+            );
+            fence(Ordering::SeqCst);
+            std::ptr::write_volatile(self.view_ptr.add(self.seqlock_offset) as *mut u32, 20);
         }
-        fence(Ordering::SeqCst);
-        let pacing = unsafe {
-            std::ptr::read_volatile(self.view_ptr.add(OFFSET_PACING_ACTIVE) as *const u32) != 0
-        };
-        fence(Ordering::SeqCst);
-        Ok(pacing)
-    }
-
-    /// Reconnects to FramePacer shared memory.
-    pub fn reconnect(&mut self) -> Result<(), IpcError> {
-        self.connect()
     }
 
     /// Closes and unmaps the shared memory section.
@@ -555,20 +609,23 @@ mod tests {
         assert_eq!(OFFSET_REAL_TARGET_FPS_MHZ, 40);
         assert_eq!(OFFSET_REAL_LIMITER_ENABLED, 0x02c);
         assert_eq!(OFFSET_REAL_LIMITER_ENABLED, 44);
-        assert_eq!(OFFSET_REFRESH_RATE_MHZ, 0x030);
-        assert_eq!(OFFSET_LIMITER_MODE, 0x034);
+        assert_eq!(OFFSET_FRAMETIME_WRITE_IDX, 0x030);
+        assert_eq!(OFFSET_PROCESS_ACTIVE_STATE, 0x034);
         assert_eq!(OFFSET_DLL_ATTACHED, 0x408);
-        assert_eq!(OFFSET_GAME_PID, 0x40c);
+        assert_eq!(OFFSET_PROBE_STATE, 0x40c);
+        assert_eq!(OFFSET_SEQLOCK, 0x4b4);
 
         const { assert!(OFFSET_LIMITER_ENABLED + 4 <= IPC_SECTION_SIZE) };
         const { assert!(OFFSET_TARGET_FPS + 4 <= IPC_SECTION_SIZE) };
         const { assert!(OFFSET_REAL_TARGET_FPS_MHZ + 4 <= IPC_SECTION_SIZE) };
         const { assert!(OFFSET_REAL_LIMITER_ENABLED + 4 <= IPC_SECTION_SIZE) };
+        const { assert!(OFFSET_SEQLOCK + 4 <= IPC_SECTION_SIZE) };
 
         assert_eq!(OFFSET_LIMITER_ENABLED % 4, 0, "Must be 4-byte aligned");
         assert_eq!(OFFSET_TARGET_FPS % 4, 0, "Must be 4-byte aligned");
         assert_eq!(OFFSET_REAL_TARGET_FPS_MHZ % 4, 0, "Must be 4-byte aligned");
         assert_eq!(OFFSET_REAL_LIMITER_ENABLED % 4, 0, "Must be 4-byte aligned");
+        assert_eq!(OFFSET_SEQLOCK % 4, 0, "Must be 4-byte aligned");
     }
 
     #[test]
@@ -584,8 +641,8 @@ mod tests {
             let active = std::ptr::read_volatile(server.view_ptr.add(0x20) as *const u32);
 
             assert_eq!(magic, IPC_MAGIC); // "FIPC"
-            assert_eq!(version, 5);
-            assert_eq!(size, 1256);
+            assert_eq!(version, 6);
+            assert_eq!(size, 1208);
             assert_eq!(active, 1);
         }
     }
@@ -764,7 +821,7 @@ mod tests {
 
         unsafe {
             std::ptr::write_volatile(server.view_ptr.add(OFFSET_DLL_ATTACHED) as *mut u32, 1);
-            std::ptr::write_volatile(server.view_ptr.add(OFFSET_GAME_PID) as *mut u32, 2);
+            std::ptr::write_volatile(server.view_ptr.add(OFFSET_PROBE_STATE) as *mut u32, 2);
             std::ptr::write_volatile(server.view_ptr.add(OFFSET_DLL_GAME_PID) as *mut u32, 0);
         }
         assert_eq!(server.get_attached_pid().unwrap(), None);
@@ -824,5 +881,36 @@ mod tests {
             std::ptr::write_volatile(server.view_ptr.add(OFFSET_OWNER_PID) as *mut u32, 9468);
         }
         assert_eq!(server.get_owner_pid().unwrap(), Some(9468));
+    }
+
+    #[test]
+    fn test_v5_layout_fallback_connect_and_ring() {
+        let mock_name = format!(r"Local\TestFIPCv5Fallback_{}", std::process::id());
+        let mut server = FramepacerIpc::create_mock_with_layout(
+            &mock_name,
+            IPC_VERSION_V5,
+            IPC_SECTION_SIZE_V5,
+            OFFSET_SEQLOCK_V5,
+        )
+        .expect("Failed to create v5 mock shared memory section");
+        server.set_target_fps(75).unwrap();
+        server.write_mock_frametime_ring(8, &[13.333; 8]);
+
+        let mut client = FramepacerIpc::with_name(&mock_name);
+        client
+            .connect_mapping(
+                &mock_name,
+                IPC_VERSION_V5,
+                IPC_SECTION_SIZE_V5,
+                OFFSET_SEQLOCK_V5,
+            )
+            .expect("Client should connect to v5 layout");
+        assert_eq!(client.protocol_version(), 5);
+        assert!(client.is_alive());
+        assert_eq!(client.get_target_fps().unwrap(), 75);
+
+        let (widx, samples) = client.read_frametime_ring(10).unwrap();
+        assert_eq!(widx, 8);
+        assert_eq!(samples.len(), 8);
     }
 }
